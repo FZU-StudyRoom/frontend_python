@@ -3,7 +3,7 @@ import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, session, setSession, logout as endSession } from '../lib/api'
 import { notify } from '../lib/feedback'
-import { canRenew, formatTime, levelLabel } from '../lib/rules'
+import { canRenew, formatTime, levelLabel, nextScheduleEnd, parseLocalTime, reservationType, reservationTypeLabel } from '../lib/rules'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import CodeButton from '../components/CodeButton.vue'
@@ -12,7 +12,7 @@ import ZoneMap from '../components/ZoneMap.vue'
 const showMap = ref(false)
 const route = useRoute(), router = useRouter(), tab = computed(() => route.meta.tab)
 const cabinets = ref([]), mine = ref(null), history = ref([]), total = ref(0), page = ref(1)
-const loading = ref(true), error = ref(''), busy = ref(false), zone = ref(''), onlyFree = ref(false), search = ref(''), modal = ref(null)
+const loading = ref(true), error = ref(''), busy = ref(false), zone = ref(''), onlyFree = ref(false), search = ref(''), modal = ref(null), schedule = ref(null)
 const emailForm = reactive({ email: session.user?.email || '', verify_code: '' })
 const showEmailModal = ref(false)
 watch(() => emailForm.email, () => { emailForm.verify_code = '' })
@@ -31,7 +31,30 @@ const clock = ref(Date.now())
 const renewalTimer = setInterval(() => { clock.value = Date.now() }, 1000)
 onUnmounted(() => clearInterval(renewalTimer))
 const renewable = computed(() => canRenew(mine.value, session.user?.level || 0, minimum.value, clock.value))
-const longTermEligible = computed(() => (session.user?.level || 0) >= 1 || session.user?.is_whitelisted === true)
+const userReservationType = computed(() => reservationType(session.user?.level || 0, session.user?.is_whitelisted === true))
+const timeline = computed(() => {
+  const start = parseLocalTime(mine.value?.start_time)?.getTime()
+  const end = parseLocalTime(mine.value?.end_time)?.getTime()
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+    return { progress: 0, caption: '时间信息不完整' }
+  }
+  const now = clock.value
+  const progress = Math.min(100, Math.max(0, ((now - start) / (end - start)) * 100))
+  let caption = '尚未开始'
+  if (now >= start && now <= end) caption = `进行中 · 剩余 ${Math.max(0, Math.ceil((end - now) / 86400000))} 天`
+  else if (now > end) {
+    const graceEnd = end + 3 * 86400000
+    caption = now <= graceEnd ? `已到期 · 续约窗口至 ${formatTime(new Date(graceEnd).toISOString())}` : '已过期'
+  }
+  return { progress, caption }
+})
+function openReserve(cabinet) {
+  modal.value = { type: 'reserve', cabinet, endDate: nextScheduleEnd(new Date(), userReservationType.value, schedule.value) }
+}
+function openRenew() {
+  if (!mine.value?.end_time) { notify('当前预约缺少结束日期，请联系管理员', 'error'); return }
+  modal.value = { type: 'renew', endDate: nextScheduleEnd(mine.value.end_time, userReservationType.value, schedule.value) }
+}
 function position(c) { return [c.zone, c.row != null ? `${c.row} 行` : '', c.col != null ? `${c.col} 列` : ''].filter(Boolean).join(' · ') || '位置暂未标注' }
 function chooseZone(name) { zone.value = name; showMap.value = false }
 async function load() {
@@ -43,9 +66,12 @@ async function load() {
       emailForm.email = session.user.email; emailForm.verify_code = ''
     }
     else {
-      const [all, current, user] = await Promise.all([api.cabinets(), api.mine(), api.info()])
+      const [all, current, user, scheduleData] = await Promise.all([
+        api.cabinets(), api.mine(), api.info(), api.schedule().catch(() => null),
+      ])
       session.user = user
       cabinets.value = all; mine.value = current; session.reservation = current
+      schedule.value = scheduleData
       if (!zones.value.includes(zone.value)) zone.value = zones.value[0] || ''
     }
   } catch (e) { error.value = e.message }
@@ -88,14 +114,38 @@ onMounted(load)
         </details>
       </div>
       <div v-if="!shown.length" class="empty-panel"><Icon name="box" :size="36" /><h3>暂无符合条件的柜子</h3><p>试试其他区域或调整查找条件。</p></div>
-      <section v-if="shown.length" class="cabinet-group"><div class="group-heading"><span>{{ zone }}</span><small>可约 {{ zoneCounts[zone]?.available ?? 0 }} / 共 {{ zoneCounts[zone]?.total ?? 0 }} 个柜子</small></div><CabinetCarousel :items="shown" :name="zone" :level="session.user?.level || 0" :reserved="!!mine" @reserve="cabinet => modal = { type: 'reserve', cabinet }" /></section>
+      <section v-if="shown.length" class="cabinet-group"><div class="group-heading"><span>{{ zone }}</span><small>可约 {{ zoneCounts[zone]?.available ?? 0 }} / 共 {{ zoneCounts[zone]?.total ?? 0 }} 个柜子</small></div><CabinetCarousel :items="shown" :name="zone" :level="session.user?.level || 0" :reserved="!!mine" @reserve="openReserve" /></section>
       <p class="page-note"><Icon name="shield" :size="15" />{{ mine ? '你已有有效预约，请先取消当前预约再选柜。' : '每人同一时间可预约一个柜子，预约资格以系统校验为准。' }}</p>
     </template>
     <template v-if="tab === 'reservation'">
       <div v-if="!mine" class="empty-panel big"><Icon name="calendar" :size="44" /><h2>为你的日常留个位置</h2><p>目前没有有效预约，去选一个合适的柜子吧。</p><RouterLink class="primary" to="/cabinets">去选柜<Icon name="arrow" :size="17" /></RouterLink></div>
-      <section v-else class="reservation-card"><div class="reservation-card-top"><span class="eyebrow">YOUR RESERVED SPACE</span><span class="badge">{{ mine.res_type === 1 ? '长期预约' : '普通预约' }}</span></div><span class="big-cabinet">{{ String(mine.cab_id).padStart(2,'0') }}<small>号柜</small></span><p>{{ position(mine) }}</p><dl><div><dt>开始时间</dt><dd>{{ formatTime(mine.start_time) }}</dd></div><div><dt>{{ mine.res_type === 1 ? '预约期限' : '到期时间' }}</dt><dd>{{ mine.res_type === 1 && !mine.end_time ? '长期使用 · 无截止时间' : formatTime(mine.end_time) }}</dd></div></dl><p class="inline-info">{{ mine.res_type === 1 ? '长期预约无需续约，请保持柜内整洁。' : session.user.level < minimum ? '当前等级不满足柜子要求，请在截止时间前清空并取消预约。' : (longTermEligible ? '你已具备长期预约资格，到期后可在 3 天宽限期内续约为长期预约。' : '普通预约在到期后 3 天内可续约，每次延长 61 天。') }}</p><div class="button-row"><button class="secondary danger-text" @click="modal = { type: 'cancel' }">取消预约</button><button v-if="mine.res_type === 0" class="primary" :disabled="!renewable" @click="modal = { type: 'renew' }">{{ renewable ? (longTermEligible ? '续约为长期预约' : '续约 61 天') : '暂不可续约' }}</button></div></section>
+      <section v-else class="reservation-timeline-panel">
+        <div class="timeline-head">
+          <span class="eyebrow">YOUR RESERVED SPACE</span>
+          <span class="badge">{{ reservationTypeLabel(mine.res_type) }}</span>
+        </div>
+        <div class="timeline-cabinet">
+          <span class="timeline-cabinet-number">{{ String(mine.cab_id).padStart(2,'0') }}<small>号柜</small></span>
+          <p>{{ position(mine) }}</p>
+        </div>
+        <div class="timeline-track-wrap">
+          <div class="timeline-labels"><span>{{ formatTime(mine.start_time) }}</span><span>{{ formatTime(mine.end_time) }}</span></div>
+          <div class="reservation-track" role="img" :aria-label="`预约时间轴：${timeline.caption}`">
+            <div class="reservation-track-fill" :style="{ width: timeline.progress + '%' }"></div>
+            <span class="track-dot start"></span>
+            <span v-if="timeline.progress > 0 && timeline.progress < 100" class="track-dot now" :style="{ left: timeline.progress + '%' }"></span>
+            <span class="track-dot end"></span>
+          </div>
+          <p class="timeline-caption">{{ timeline.caption }}</p>
+        </div>
+        <p class="inline-info">{{ !mine.end_time ? '当前预约缺少结束日期，请联系管理员处理。' : session.user.level < minimum ? '当前等级不满足柜子要求，请在截止时间前清空并取消预约。' : '到期后 3 天内可续约到下一个时段；续约时按当时的资格确定时长。' }}</p>
+        <div class="button-row">
+          <button class="secondary danger-text" @click="modal = { type: 'cancel' }">取消预约</button>
+          <button class="primary" :disabled="!renewable" @click="openRenew">{{ renewable ? '续约' : '暂不可续约' }}</button>
+        </div>
+      </section>
     </template>
-    <template v-if="tab === 'history'"><div v-if="!history.length" class="empty-panel big"><Icon name="history" :size="40" /><h3>还没有历史记录</h3><p>结束后的预约会记录在这里。</p></div><article v-for="(item,index) in history" :key="index" class="history-card"><span class="history-icon"><Icon name="box" :size="24" /></span><div><h3>{{ item.cab_id }} 号柜 <span class="badge neutral">{{ item.res_type === 1 ? '长期' : '普通' }}</span></h3><p>开始 {{ formatTime(item.start_time) }}</p><p>结束 {{ formatTime(item.end_time) }}</p></div><span class="history-ended">已结束</span></article><div v-if="total > 0" class="pagination"><span>共 {{ total }} 条</span><button class="secondary" :disabled="page === 1" @click="flip(-1)">上一页</button><strong>{{ page }}</strong><button class="secondary" :disabled="page * 10 >= total" @click="flip(1)">下一页</button></div></template>
+    <template v-if="tab === 'history'"><div v-if="!history.length" class="empty-panel big"><Icon name="history" :size="40" /><h3>还没有历史记录</h3><p>结束后的预约会记录在这里。</p></div><article v-for="(item,index) in history" :key="index" class="history-card"><span class="history-icon"><Icon name="box" :size="24" /></span><div><h3>{{ item.cab_id }} 号柜</h3><p>开始 {{ formatTime(item.start_time) }}</p><p>结束 {{ formatTime(item.end_time) }}</p></div><span class="history-ended">已结束</span></article><div v-if="total > 0" class="pagination"><span>共 {{ total }} 条</span><button class="secondary" :disabled="page === 1" @click="flip(-1)">上一页</button><strong>{{ page }}</strong><button class="secondary" :disabled="page * 10 >= total" @click="flip(1)">下一页</button></div></template>
     <template v-if="tab === 'profile'">
       <section class="white-card account-card">
         <header class="account-heading"><span class="avatar large">{{ session.user.email?.[0]?.toUpperCase() }}</span><div><h2>个人信息</h2><span class="badge">{{ levelLabel(session.user.level) }}</span></div></header>
@@ -115,7 +165,25 @@ onMounted(load)
     </form>
   </Modal>
   <ZoneMap v-if="showMap" :zones="zones" :counts="zoneCounts" @close="showMap = false" @select="chooseZone" />
-  <Modal v-if="modal" :title="modal.type === 'reserve' ? '确认预约' : modal.type === 'cancel' ? '取消当前预约？' : '确认续约'" :busy="busy" @close="modal = null"><template v-if="modal.type === 'reserve'"><div class="confirm-cabinet"><Icon name="box" :size="35" /><strong>{{ modal.cabinet.cab_id }} 号柜</strong><p>{{ position(modal.cabinet) }}</p></div><p class="muted">预约类型和截止时间由系统根据你的资格确定。预约成功后，可在「我的预约」中查看。</p></template><p v-else class="muted">{{ modal.type === 'cancel' ? '请先取走柜内所有物品。取消后柜子将立即释放，其他同学可以预约。' : (longTermEligible ? '确认后本次预约将转为长期预约，不再设置截止时间。' : '确认后在原截止时间基础上延长 61 天。') }}</p><div class="modal-actions"><button class="secondary" :disabled="busy" @click="modal = null">再想想</button><button :class="modal.type === 'cancel' ? 'danger' : 'primary'" :disabled="busy" @click="action">{{ busy ? '处理中…' : '确认' }}</button></div></Modal>
+  <Modal v-if="modal" :title="modal.type === 'reserve' ? '确认预约' : modal.type === 'cancel' ? '取消当前预约？' : '确认续约'" :busy="busy" @close="modal = null">
+    <template v-if="modal.type === 'reserve'">
+      <div class="confirm-cabinet"><Icon name="box" :size="35" /><strong>{{ modal.cabinet.cab_id }} 号柜</strong><p>{{ position(modal.cabinet) }}</p></div>
+      <p class="muted">预约类型：<strong>{{ reservationTypeLabel(userReservationType) }}</strong></p>
+      <p class="muted">本次预约到期：<strong>{{ modal.endDate || '按系统时间表确定' }} 23:59</strong></p>
+      <p class="muted">系统按当前时段自动确定到期日，到期后可在 3 天宽限期内续约到下一个时段。</p>
+      <p class="muted">预约成功后，可在「我的预约」中查看。</p>
+    </template>
+    <template v-else-if="modal.type === 'cancel'">
+      <p class="muted">请先取走柜内所有物品。取消后柜子将立即释放，其他同学可以预约。</p>
+    </template>
+    <template v-else>
+      <p class="muted">续约类型：<strong>{{ reservationTypeLabel(userReservationType) }}</strong></p>
+      <p class="muted">原结束时间：{{ formatTime(mine.end_time) }}</p>
+      <p class="muted">续约后到期：<strong>{{ modal.endDate || '按系统时间表确定' }} 23:59</strong></p>
+      <p class="muted">续约按当前资格进入下一个时段；到期后 3 天内可续约。</p>
+    </template>
+    <div class="modal-actions"><button class="secondary" :disabled="busy" @click="modal = null">再想想</button><button :class="modal.type === 'cancel' ? 'danger' : 'primary'" :disabled="busy" @click="action">{{ busy ? '处理中…' : '确认' }}</button></div>
+  </Modal>
 </template>
 
 <style scoped>
@@ -150,4 +218,21 @@ onMounted(load)
 .cabinet-group{margin-top:14px}
 .group-heading{margin-bottom:4px}
 .page-note{margin-top:16px;font-size:11px}
+.reservation-timeline-panel{padding:28px;background:linear-gradient(180deg,#fff,#f7faf5);border:1px solid var(--border);border-radius:16px}
+.timeline-head{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.timeline-head .eyebrow{margin:0;font-size:9px;color:#8ca27d;letter-spacing:.14em}
+.timeline-cabinet{display:flex;align-items:baseline;gap:16px;margin:18px 0 24px;flex-wrap:wrap}
+.timeline-cabinet-number{color:var(--green);font-size:52px;font-weight:450;line-height:1;letter-spacing:-.06em}
+.timeline-cabinet-number small{font-size:13px;margin-left:6px;letter-spacing:0;color:#819673}
+.timeline-cabinet p{margin:0;color:#83927d;font-size:12px}
+.timeline-track-wrap{margin:8px 0 22px}
+.timeline-labels{display:flex;justify-content:space-between;gap:12px;font-size:11px;color:#89958e;margin-bottom:8px}
+.reservation-track{position:relative;height:10px;border-radius:999px;background:#e7eee3;margin:0 6px}
+.reservation-track-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#8fbf83,#176b55);transition:width .3s ease}
+.track-dot{position:absolute;top:50%;width:12px;height:12px;border-radius:50%;background:#fff;border:3px solid #b7c9a7;transform:translate(-50%,-50%)}
+.track-dot.start{left:0;border-color:#8fbf83}
+.track-dot.end{left:100%;border-color:var(--green)}
+.track-dot.now{background:var(--green);border-color:#fff;box-shadow:0 0 0 3px #176b5522}
+.timeline-caption{margin:10px 0 0;font-size:12px;color:#536354;font-weight:500}
+@media(max-width:480px){.reservation-timeline-panel{padding:20px}.timeline-cabinet-number{font-size:40px}.timeline-labels{font-size:10px}}
 </style>

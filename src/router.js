@@ -9,6 +9,7 @@ export const router = createRouter({
     { path: '/reservation', component: () => import('./views/Student.vue'), meta: { tab: 'reservation' } },
     { path: '/history', component: () => import('./views/Student.vue'), meta: { tab: 'history' } },
     { path: '/profile', component: () => import('./views/Student.vue'), meta: { tab: 'profile' } },
+    { path: '/admin/schedule', component: () => import('./views/Schedule.vue'), meta: { admin: true } },
     { path: '/admin/:kind(reservations|users|whitelist)', component: () => import('./views/Admin.vue'), meta: { admin: true } },
     { path: '/:pathMatch(.*)*', redirect: '/cabinets' },
   ],
